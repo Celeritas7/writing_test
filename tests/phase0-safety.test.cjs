@@ -21,7 +21,7 @@ const updateSource=excerpt(ghost,'async function jpUpdateReviews(', '/* かな�
 function rig(){
   let saved=[],sent=[];
   const deps={
-    fetch:async()=>({ok:true,json:async()=>saved}),
+    jpRead:async()=>({rows:saved}),
     jpUserQ:()=> 'user_id=eq.verified&',
     ghRK:(k,d)=>k+'\u0001'+d,
     ghSlowLimit:()=>20,
@@ -36,21 +36,21 @@ function rig(){
 test('Japanese retry counts a sheet only once',async()=>{
   const r=rig(),fn=instantiate(updateSource,'jpUpdateReviews',r.deps);
   const log=[{kanji:'犬',direction:'read',seconds:6,is_correct:true,rating:5,test_date:'2026-11-24'}];
-  await fn(log,'https://example.test','test-key','session-123');
+  await fn(log,{owner:'5817df8a-043f-4aaf-9832-59ff82a6ae2e'},'session-123');
   assert.equal(r.sent[0].length,1);
   assert.equal(r.saved[0].history[0].sid,'session-123');
   assert.equal(r.saved[0].correct_count,1);
-  await fn(log,'https://example.test','test-key','session-123');
+  await fn(log,{owner:'5817df8a-043f-4aaf-9832-59ff82a6ae2e'},'session-123');
   assert.equal(r.sent[1].length,0);
   assert.equal(r.saved[0].correct_count,1);
 });
 test('Failed review fetch refuses to write a fresh row',async()=>{
   const r=rig();let writes=0;
   const fn=instantiate(updateSource,'jpUpdateReviews',{...r.deps,
-    fetch:async()=>({ok:false,status:403,json:async()=>({message:'Denied'})}),
+    jpRead:async()=>{throw Error('Denied');},
     jpPostSplit:async()=>{writes++;},
   });
-  await assert.rejects(fn([{kanji:'犬',direction:'read'}],'https://example.test','k','s'),/Denied/);
+  await assert.rejects(fn([{kanji:'犬',direction:'read'}],{owner:'verified'},'s'),/Denied/);
   assert.equal(writes,0);
 });
 test('Durable draft stores retry IDs, marks and pencil strokes',async()=>{
@@ -62,7 +62,7 @@ test('Durable draft stores retry IDs, marks and pencil strokes',async()=>{
         time:{x:8},sessionId:'stable',attemptIds:{x:'uuid-1'},
         attemptTime:'2026-11-24',savePrepared:true},
       idb:{set:async(_key,entry)=>{saved=entry;}},GH_DRAFT_KEY:'gh-draft',
-      ghCurrentDraftKey:()=> 'gh-draft'
+      ghCurrentDraftKey:()=> 'gh-draft',ghRetainLegacyJapaneseDraft:async()=>{},structuredClone
     });
   await fn();
   assert.equal(saved.sessionId,'stable');

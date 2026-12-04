@@ -1,0 +1,35 @@
+name: OL-3C Writing Test Technical compatibility (isolated only)
+on:
+  pull_request:
+    paths:
+      - 'js/**'
+      - 'sw.js'
+      - 'index.html'
+      - 'technical-signin.html'
+      - 'tests/**'
+      - 'docs/OL-3C-TECHNICAL-COMPATIBILITY.md'
+      - '.github/workflows/ol3c-writing-compatibility.yml'
+permissions:
+  contents: read
+jobs:
+  writing-compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact candidate and fixture regressions
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          node --check js/ghost_test.js
+          node --check js/japanese_source.js
+          node --test tests/*.test.cjs tests/*.test.mjs
+          echo OL3C_WRITING_COMPATIBILITY_PASS

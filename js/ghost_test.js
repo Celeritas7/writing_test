@@ -3,6 +3,12 @@ let GH={topic:null, marks:{}, strokes:[], tool:'pen', wi:1, ghost:false, items:[
 const GH_W=[1.6,2.6,4.2];
 
 const GH_LANG=/lang|japan|kanji|kana|vocab|word/i;
+function ghJapaneseHeld(){
+  if(!GH.ext||['hub','lex_import'].includes(GH.ext.src))return false;
+  const owner=SESSION&&SESSION.user&&SESSION.user.id;
+  return !owner||!GH.ext.hubOwner||GH.ext.hubOwner!==owner||
+    (!GH.ext.downloaded&&(GH.technicalHeld||!GH.ext.technicalUid));
+}
 function ghostTopics(){
   const langSubs=new Set(SUBJECTS.filter(s=>GH_LANG.test(s.name)).map(s=>s.id));
   return TOPICS.filter(t=>(langSubs.has(t.subject_id)||GH_LANG.test(t.name))&&PROBLEMS.some(p=>p.topic_id===t.id&&p.answer));
@@ -10,6 +16,10 @@ function ghostTopics(){
 function renderGhost(){
   document.body.classList.add('gh-view');
   if(!ghDraftChecked){ ghDraftRestore().then(ok=>{ renderGhost(); if(ok) toast('Picked up where you left off — unsaved sheet restored.', 4000); }); return; }
+  if(ghJapaneseHeld()){
+    $('main').innerHTML='<h1>Japanese writing is retained</h1><p>This sheet is retained for its original account. Online sheets also require the original Japanese sign-in. Handwriting and pending results have not been deleted.</p><a class="btn" href="technical-signin.html" target="_blank" rel="noopener">Sign in to Japanese</a> <button class="btn" onclick="jpVerifySession()">Verify Japanese session</button> <button class="btn ghost" onclick="ghExportRetainedJapanese()">Export retained writing</button><p>Existing local packs remain available offline. A save awaiting reconciliation will not be replayed automatically.</p>';
+    return;
+  }
   const tops=ghostTopics();
   if(!tops.length&&!GH.ext){ $('main').innerHTML=`<div class="kicker">Ghost test</div><h1 style="margin:4px 0 6px">Write on screen</h1>
     <div class="card" style="max-width:640px"><p style="margin:0 0 10px">Ghost test is for <b>language study</b> — word ⇄ reading pairs you write by hand.</p>
@@ -160,9 +170,12 @@ window.ghDownloadJapanese=async()=>{
 };
 window.ghOpenOfflineJapanese=async()=>{
   if(!window.WTOffline||!SESSION)return;
+  const owner=SESSION.user&&SESSION.user.id;
   try{
-    const saved=await WTOffline.japanese(SESSION.user.id);
+    const saved=await WTOffline.japanese(owner);
     if(!saved||!saved.items||!saved.items.length)throw Error('No saved Japanese sheet. Download one while online.');
+    if(!owner||saved.id!==owner||owner!==(SESSION&&SESSION.user&&SESSION.user.id))
+      throw Error('The downloaded Japanese sheet belongs to its original Hub account.');
     if(GH.savePrepared&&!GH.locked)throw Error('Finish retrying the interrupted save first');
     if(GH.strokes.length||Object.values(GH.marks||{}).some(Boolean)){
       const proceed=await ask({title:'Open saved Japanese sheet?',
@@ -170,8 +183,9 @@ window.ghOpenOfflineJapanese=async()=>{
         ok:'Open saved sheet',cancel:'Keep current sheet',danger:true});
       if(!proceed)return;
     }
+    if(owner!==(SESSION&&SESSION.user&&SESSION.user.id))throw Error('The Hub account changed. Your writing is retained.');
     if(ghFresh()===false)return;
-    GH.ext={label:saved.label+' · downloaded',src:'jp',items:saved.items};
+    GH.ext={label:saved.label+' · downloaded',src:'jp',items:saved.items,downloaded:true,hubOwner:owner};
     GH_PANEL=false;GH.seq=false;renderGhost();
   }catch(e){toast('Could not open Japanese sheet: '+(e.message||e),7000);}
 };
@@ -197,7 +211,7 @@ window.ghSeed=async()=>{ if(GH.savePrepared&&!GH.locked){toast('Retry the interr
 window.ghFresh=()=>{
   if(GH.savePrepared&&!GH.locked){toast('This sheet has an interrupted save. Retry Save results before starting another sheet.',8500);return false;}
   GH.marks={}; GH.strokes=[]; GH.time={}; GH.focus=null; GH.locked=false;
-  GH.sessionId=null; GH.attemptIds={}; GH.attemptTime=null; GH.savePrepared=false;
+  GH.sessionId=null; GH.attemptIds={}; GH.attemptTime=null; GH.savePrepared=false; GH.technicalReceipt=null;
   ghDraftClear(); return true;
 };
 
@@ -207,7 +221,31 @@ window.ghFresh=()=>{
    7 days. Nothing leaves the device; a save or a new set clears it. */
 const GH_DRAFT_KEY='gh-draft', GH_DRAFT_TTL=7*864e5;
 const GH_LEX_DRAFT_KEY=id=>'gh-draft-lex-'+id;
+const GH_TECH_DRAFT_KEY=(hub,technical)=>'gh-draft-technical-'+hub+'-'+technical;
+const GH_TECH_LAST_KEY=hub=>'gh-last-technical-draft-'+hub;
+const GH_OFFLINE_JP_DRAFT_KEY=hub=>'gh-draft-japanese-offline-'+hub;
+function ghIsJapaneseDraft(d){return !!(d&&d.ext&&!['hub','lex_import'].includes(d.ext.src));}
+async function ghRetainLegacyJapaneseDraft(){
+  const d=await idb.get(GH_DRAFT_KEY);
+  if(!ghIsJapaneseDraft(d))return;
+  // Immutable retained copy. No current account is assigned to legacy evidence.
+  const key='gh-retained-japanese-'+String(d.ts||0)+'-'+String(d.sessionId||'legacy');
+  if(!await idb.get(key))await idb.set(key,d);
+  const existing=await idb.get('gh-retained-japanese-index')||[];
+  if(!existing.includes(key))await idb.set('gh-retained-japanese-index',[...existing,key]);
+}
+
 function ghCurrentDraftKey(){
+  if(GH.ext&&GH.ext.src==='jp'&&GH.ext.downloaded){
+    const hub=SESSION&&SESSION.user&&SESSION.user.id;
+    if(!hub||GH.ext.hubOwner!==hub)throw Error('Downloaded Japanese writing belongs to its original Hub account');
+    return GH_OFFLINE_JP_DRAFT_KEY(hub);
+  }
+  if(GH.ext&&GH.ext.src==='jp'&&GH.ext.technicalUid&&GH.ext.hubOwner){
+    const hub=SESSION&&SESSION.user&&SESSION.user.id;
+    if(hub!==GH.ext.hubOwner)throw Error('Japanese writing belongs to another Hub account');
+    return GH_TECH_DRAFT_KEY(hub,GH.ext.technicalUid);
+  }
   if(GH.ext&&GH.ext.src==='lex_import'){
     const owner=DEMO?'demo':SESSION&&SESSION.user&&SESSION.user.id;
     if(!owner||GH.ext.owner!==owner)throw Error('Cannot save another account\'s imported draft');
@@ -220,11 +258,20 @@ let ghDraftT=0;
    ordinary handwriting draft. The same session ID survives interrupted saves. */
 async function ghDraftPersist(){
   if(GH.locked||!GH.items.length||typeof idb==='undefined') throw new Error('Local draft storage unavailable');
-  const strokes=GH.strokes.map(({w,e,own,ox,oy,p})=>({w,e,own,ox,oy,p}));
-  await idb.set(ghCurrentDraftKey(),{ts:Date.now(), topic:GH.topic, ext:GH.ext, seq:!!GH.seq,
-    marks:GH.marks, strokes, time:GH.time, sessionId:GH.sessionId||null,
-    attemptIds:GH.attemptIds||{}, attemptTime:GH.attemptTime||null,
-    savePrepared:!!GH.savePrepared});
+  const key=ghCurrentDraftKey();
+  // Snapshot before awaiting storage: a later UI/account change cannot be
+  // attributed to this draft's earlier owner key.
+  const snapshot=structuredClone({ts:Date.now(),topic:GH.topic,ext:GH.ext,seq:!!GH.seq,
+    marks:GH.marks,strokes:GH.strokes.map(({w,e,own,ox,oy,p})=>({w,e,own,ox,oy,p})),
+    time:GH.time,sessionId:GH.sessionId||null,attemptIds:GH.attemptIds||{},
+    attemptTime:GH.attemptTime||null,savePrepared:!!GH.savePrepared,
+    technicalReceipt:GH.technicalReceipt||null});
+  if(key===GH_DRAFT_KEY)await ghRetainLegacyJapaneseDraft();
+  await idb.set(key,snapshot);
+  const ext=snapshot.ext;
+  if(ext&&ext.src==='jp'&&ext.technicalUid&&ext.hubOwner)
+    await idb.set(GH_TECH_LAST_KEY(ext.hubOwner),{key,hubOwner:ext.hubOwner,technicalUid:ext.technicalUid});
+
 }
 function ghDraftSave(){ clearTimeout(ghDraftT); ghDraftT=setTimeout(async()=>{
   if(GH.locked||!GH.items.length||typeof idb==='undefined') return;
@@ -234,21 +281,42 @@ function ghDraftSave(){ clearTimeout(ghDraftT); ghDraftT=setTimeout(async()=>{
 function ghDraftClear(){
   clearTimeout(ghDraftT);
   if(typeof idb!=='undefined'){
-    try{ idb.set(ghCurrentDraftKey(),null).catch(()=>{}); }catch(e){}
+    try{
+      const key=ghCurrentDraftKey();
+      if(key!==GH_DRAFT_KEY){idb.set(key,null).catch(()=>{});return;}
+      // A Hub reset must not remove a legacy Japanese draft occupying the old key.
+      idb.get(key).then(d=>{if(!ghIsJapaneseDraft(d))return idb.set(key,null);}).catch(()=>{});
+    }catch(e){}
   }
 }
 let ghDraftChecked=false;
 async function ghDraftRestore(){
   if(ghDraftChecked||typeof idb==='undefined') return false; ghDraftChecked=true;
+  const hub=DEMO?'demo':SESSION&&SESSION.user&&SESSION.user.id;
   let d=null;
   try{
-    d=await idb.get(GH_DRAFT_KEY); // preserve the existing Japanese/Hub resume path
+    d=await idb.get(GH_DRAFT_KEY); // legacy path remains readable and retained
+    if(ghIsJapaneseDraft(d))await ghRetainLegacyJapaneseDraft();
+    // Old unmapped/other-owner Japanese evidence remains stored for private review.
+    // It is never assigned to the next account that opens this browser.
+    if(ghIsJapaneseDraft(d)&&(!hub||d.ext.hubOwner!==hub))d=null;
+    const pointer=hub&&await idb.get(GH_TECH_LAST_KEY(hub));
+    if(pointer&&pointer.hubOwner===hub&&pointer.key===GH_TECH_DRAFT_KEY(hub,pointer.technicalUid)){
+      const candidate=await idb.get(pointer.key);
+      if(candidate&&candidate.ext&&candidate.ext.hubOwner===hub&&
+         candidate.ext.technicalUid===pointer.technicalUid&&(!d||candidate.ts>=d.ts))d=candidate;
+    }
+    const offline=hub&&await idb.get(GH_OFFLINE_JP_DRAFT_KEY(hub));
+    if(offline&&offline.ext&&offline.ext.src==='jp'&&offline.ext.downloaded&&
+       offline.ext.hubOwner===hub&&(!d||offline.ts>=d.ts))d=offline;
     if(!d||!d.ts||Date.now()-d.ts>GH_DRAFT_TTL){
       const id=DEMO?'demo':SESSION&&SESSION.user&&SESSION.user.id;
       if(id)d=await idb.get(GH_LEX_DRAFT_KEY(id));
     }
   }catch(e){}
+  if(hub!==(DEMO?'demo':SESSION&&SESSION.user&&SESSION.user.id)){ghDraftChecked=false;return false;}
   if(!d||!d.ts||Date.now()-d.ts>GH_DRAFT_TTL) return false;
+  if(ghIsJapaneseDraft(d)&&(!hub||d.ext.hubOwner!==hub))return false;
   if(d.ext&&d.ext.src==='lex_import'){
     const current=DEMO?'demo':SESSION&&SESSION.user&&SESSION.user.id;
     if(!current||d.ext.owner!==current)return false; // never display another learner's imported sheet
@@ -256,7 +324,8 @@ async function ghDraftRestore(){
   if(d.ext) GH.ext=d.ext; else if(d.topic) GH.topic=d.topic;
   GH.seq=d.seq; GH.marks=d.marks||{}; GH.strokes=d.strokes||[]; GH.time=d.time||{};
   GH.sessionId=d.sessionId||null; GH.attemptIds=d.attemptIds||{}; GH.attemptTime=d.attemptTime||null;
-  GH.savePrepared=!!d.savePrepared; GH.locked=false;
+  GH.savePrepared=!!d.savePrepared; GH.technicalReceipt=d.technicalReceipt||null; GH.locked=false;
+  if(GH.ext&&!['hub','lex_import'].includes(GH.ext.src)&&!GH.ext.downloaded)GH.technicalHeld=true;
   return true;
 }
 window.ghPick=id=>{ if(ghFresh()===false)return; GH.ext=null; GH.topic=id; renderGhost(); };
@@ -264,18 +333,21 @@ window.ghPick=id=>{ if(ghFresh()===false)return; GH.ext=null; GH.topic=id; rende
    can show Japanese-database sheets (they never enter written_test_attempts)
    and offer a retry sheet built from the wrong ones. */
 const GH_LOG_KEY='gh-sessions';
-window.ghSessions=()=>{ try{ return JSON.parse(localStorage.getItem(GH_LOG_KEY)||'[]'); }catch(e){ return []; } };
+function ghAllSessions(){try{return JSON.parse(localStorage.getItem(GH_LOG_KEY)||'[]');}catch(e){return [];}}
+window.ghSessions=()=>ghAllSessions().filter(s=>s.src!=='jp'||
+  (typeof jpCurrentUid==='function'&&s.technicalUid&&s.technicalUid===jpCurrentUid()&&
+   s.hubOwner===(SESSION&&SESSION.user&&SESSION.user.id)));
 function ghLogSession(){
   const items=GH.items.map(p=>({id:p.id, prompt:p.prompt, answer:p.answer, kanji:p.kanji||null, rev:!!p.rev, mean:!!p.mean, subtitle:p.subtitle||'', topic_id:p.topic_id, m:GH.marks[p.id]||0}));
   const label=GH.ext?GH.ext.label:((TOPICS.find(t=>t.id===GH.topic)||{}).name||'Ghost test');
-  const list=ghSessions(); list.unshift({ts:Date.now(), label, src:GH.ext?(GH.ext.src||'jp'):'hub', topic:GH.topic, n:items.length, right:items.filter(i=>i.m===1).length, items});
+  const list=ghAllSessions(); list.unshift({ts:Date.now(), label, technicalUid:GH.ext&&GH.ext.technicalUid||null,hubOwner:SESSION&&SESSION.user&&SESSION.user.id, src:GH.ext?(GH.ext.src||'jp'):'hub', topic:GH.topic, n:items.length, right:items.filter(i=>i.m===1).length, items});
   try{ localStorage.setItem(GH_LOG_KEY, JSON.stringify(list.slice(0,40))); }catch(e){}
 }
 window.ghRetrySession=i=>{
   const s=ghSessions()[i]; if(!s) return;
   const wrong=s.items.filter(x=>x.m!==1), pick=wrong.length?wrong:s.items;
   if(ghFresh()===false)return;
-  GH.ext={label:'Retry · '+s.label, src:s.src, items:pick.map((x,k)=>({...x, number:k+1, unit_no:k+1, src:s.src==='jp'?'jp':undefined}))};
+  GH.ext={label:'Retry · '+s.label, src:s.src,technicalUid:s.technicalUid,hubOwner:s.hubOwner, items:pick.map((x,k)=>({...x, number:k+1, unit_no:k+1, src:s.src==='jp'?'jp':undefined}))};
   location.hash='ghost'; renderGhost();
 };
 window.ghMark=(e,id)=>{
@@ -352,16 +424,15 @@ function ghClock(id){
 /* one read per sheet — last 3 times per word, so the icon can fire live */
 async function ghLoadLimits(){
   GH.limit={};
-  const c=ghCfg(), url=(typeof JP!=='undefined'&&JP.url)||c.url, key=(typeof JP!=='undefined'&&JP.key)||c.key;
-  if(DEMO||!GH.ext||GH.ext.src==='lex_import'||!url||!key||!GH.items.length||
+  if(DEMO||!GH.ext||GH.ext.src==='lex_import'||!GH.items.length||
      window.WTOffline&&WTOffline.shouldQueue())return;
   const list=GH.items.map(ghKeyOf).filter(Boolean);
   const inList='('+list.map(k=>'"'+String(k).replace(/"/g,'')+'"').join(',')+')';
   try{
-    const r=await fetch(url+'/rest/v1/japanese_user_reviews?'+jpUserQ()+'kanji=in.'+encodeURIComponent(inList)+'&select=kanji,direction,history',{headers:{apikey:key,Authorization:'Bearer '+key}});
-    if(!r.ok) return;
-    for(const row of await r.json()) GH.limit[ghRK(row.kanji,row.direction||'read')]=ghSlowLimit(row);
+    const {rows}=await jpGet('japanese_user_reviews?'+jpUserQ()+'kanji=in.'+encodeURIComponent(inList)+'&select=kanji,direction,history');
+    for(const row of rows) GH.limit[ghRK(row.kanji,row.direction||'read')]=ghSlowLimit(row);
   }catch(e){}
+
 }
 
 /* ---- marking: tap to cycle, or arm a brush and drag across items ---- */
@@ -721,13 +792,10 @@ function srsNext(prev, rating, slow){
   if((prev.wrong_count||0)+(rating<3?1:0)>=5) step=Math.min(step,2);   // leech cap: max 4 days
   return {step, lapses, halved, days:SRS[step]||1};
 }
-async function jpUpdateReviews(log, url, key, sessionId){
-  const H={apikey:key, Authorization:'Bearer '+key, 'Content-Type':'application/json'};
+async function jpUpdateReviews(log, scope, sessionId){
   const list=log.map(r=>r.kanji);
   const inList='('+list.map(k=>'"'+String(k).replace(/"/g,'')+'"').join(',')+')';
-  const q=await fetch(`${url}/rest/v1/japanese_user_reviews?${jpUserQ()}kanji=in.${encodeURIComponent(inList)}&select=id,kanji,direction,correct_count,wrong_count,user_id,history,step,lapses,seconds`,{headers:H});
-  if(!q.ok){ const b=await q.json().catch(()=>({})); throw new Error('Review read failed: '+(b.message||'HTTP '+q.status)); }
-  const have=await q.json();
+  const {rows:have}=await jpRead(scope,`japanese_user_reviews?user_id=eq.${encodeURIComponent(scope.owner)}&kanji=in.${encodeURIComponent(inList)}&select=id,kanji,direction,correct_count,wrong_count,user_id,history,step,lapses,seconds`);
   const byK={}; for(const r of have) byK[ghRK(r.kanji,r.direction||'read')]=r;
   const today=new Date(), iso=today.toISOString();
   const plan=[];
@@ -745,22 +813,19 @@ async function jpUpdateReviews(log, url, key, sessionId){
       correct_count:(prev.correct_count||0)+(l.is_correct?1:0), wrong_count:(prev.wrong_count||0)+(l.is_correct?0:1),
       history:[...(Array.isArray(prev.history)?prev.history:[]), {d:l.test_date, r:l.rating, s:l.seconds||0, w:slow?1:0, sid:sessionId}].slice(-20)};
     /* user_id is text NOT NULL with no default — a new word 400s without it */
-    row.user_id=jpUser()||prev.user_id||l.user_id||ghWho();
+    row.user_id=scope.owner;
     if(prev.id!=null) row.id=prev.id;
     return row;
   }).filter(Boolean);
-  await jpPostSplit(`${url}/rest/v1/japanese_user_reviews`, H, rows);
+  await jpPostSplit('japanese_user_reviews', scope, rows);
   return plan;
 }
 /* かな→kanji (written recall) also drives the 1–5 rating in japanese_user_markings:
    pass → first-two band (2 if unmarked), fail → last-three band (5 if unmarked) */
-async function jpUpdateMarkings(items, url, key, who){
-  const H={apikey:key, Authorization:'Bearer '+key, 'Content-Type':'application/json'};
+async function jpUpdateMarkings(items, scope){
   if(!items.length) return 0;
   const inList='('+items.map(i=>'"'+String(i.kanji).replace(/"/g,'')+'"').join(',')+')';
-  const q=await fetch(`${url}/rest/v1/japanese_user_markings?${jpUserQ()}kanji=in.${encodeURIComponent(inList)}&select=id,kanji,marking,user_id`,{headers:H});
-  if(!q.ok){ const b=await q.json().catch(()=>({})); throw new Error('Marking read failed: '+(b.message||'HTTP '+q.status)); }
-  const have=await q.json();
+  const {rows:have}=await jpRead(scope,`japanese_user_markings?user_id=eq.${encodeURIComponent(scope.owner)}&kanji=in.${encodeURIComponent(inList)}&select=id,kanji,marking,user_id`);
   const byK={}; for(const r of have) byK[r.kanji]=r;
   const iso=new Date().toISOString();
   const rows=items.map(it=>{
@@ -770,23 +835,44 @@ async function jpUpdateMarkings(items, url, key, who){
     if(it.pass) mark = (cur>=1&&cur<=2) ? cur : 2;      // stay if already in first two, else 2
     else        mark = (cur>=3&&cur<=5) ? cur : 5;      // stay if already in last three, else 5
     const row={kanji:it.kanji, marking:mark, updated_at:iso, marked_at:iso};
-    row.user_id=jpUser()||prev.user_id||who||ghWho();
+    row.user_id=scope.owner;
     if(prev.id!=null) row.id=prev.id;
     return row;
   });
-  await jpPostSplit(`${url}/rest/v1/japanese_user_markings`, H, rows);
+  await jpPostSplit('japanese_user_markings', scope, rows);
   return rows.length;
 }
 /* PostgREST wants every object in a bulk body to carry the same keys, so rows
    that already have an id (upsert) and brand-new rows (insert) go separately */
-async function jpPostSplit(endpoint, H, rows){
-  const known=rows.filter(r=>r.id!=null), fresh=rows.filter(r=>r.id==null);
+async function jpWrite(scope,resource,rows,prefer){
+  await jpAssert(scope);
+  GH.technicalReceipt={state:'dispatched',technicalUid:scope.lease.uid,owner:scope.owner,
+    sessionId:GH.sessionId,resource,at:GH.attemptTime};
+  await ghDraftPersist(); // durable intent before every mutation
+  await jpAssert(scope);
+  try{await scope.access.request(scope.lease,resource,{method:'POST',body:rows,prefer});}
+  catch(e){throw jpAccessFailed(e,scope.version);}
+  await jpAssert(scope);
+  GH.technicalReceipt.state='acknowledged';
+  await ghDraftPersist();
+}
+async function jpPostSplit(resource,scope,rows){
+  const known=rows.filter(r=>r.id!=null),fresh=rows.filter(r=>r.id==null);
   for(const [list,prefer] of [[known,'resolution=merge-duplicates,return=minimal'],[fresh,'return=minimal']]){
-    if(!list.length) continue;
-    const r=await fetch(endpoint,{method:'POST',headers:{...H, Prefer:prefer},body:JSON.stringify(list)});
-    if(!r.ok){ const b=await r.json().catch(()=>({})); throw new Error(b.message||('HTTP '+r.status)); }
+    if(list.length)await jpWrite(scope,resource,list,prefer);
   }
 }
+window.ghExportRetainedJapanese=()=>{
+  if(!GH.ext||['hub','lex_import'].includes(GH.ext.src))return;
+  const owner=SESSION&&SESSION.user&&SESSION.user.id;
+  if(!GH.ext.hubOwner||GH.ext.hubOwner!==owner){toast('Retained sheet ownership needs private review before export.',6500);return;}
+  const backup={format:'writing-technical-retained-v1',ext:GH.ext,items:GH.items,
+    marks:GH.marks,strokes:GH.strokes,time:GH.time,sessionId:GH.sessionId,
+    attemptIds:GH.attemptIds,attemptTime:GH.attemptTime,technicalReceipt:GH.technicalReceipt||null};
+  const url=URL.createObjectURL(new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}));
+  const link=document.createElement('a');link.href=url;link.download='private-japanese-writing.json';link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 let GH_SAVING=false;
 window.ghSave=async()=>{
   if(GH_SAVING) return;
@@ -806,7 +892,7 @@ async function ghQueueOfflineSession(rows){
   const hub=!GH.ext||GH.ext.src==='hub';
   const record={
     id:'ghost-'+GH.sessionId,owner,kind:hub?'hub':'japanese',
-    createdAt:GH.attemptTime,rows:hub?rows:[],
+    createdAt:GH.attemptTime,rows:hub?rows:[],technicalReceipt:GH.technicalReceipt||null,
     items:GH.items.filter(p=>GH.marks[p.id]).map(p=>({
       id:p.id,topic_id:p.topic_id,prompt:p.prompt,answer:p.answer,
       kanji:p.kanji||null,direction:ghDirOf(p),raw_mark:GH.marks[p.id],
@@ -831,6 +917,9 @@ async function ghQueueOfflineSession(rows){
 
 async function ghSaveNow(){
   const log_n=n=>n+' result'+(n===1?'':'s')+' marked';
+  if(ghJapaneseHeld()){
+    toast('Japanese writing is retained for its original account. Verify that account before saving.',8500);return;
+  }
   GH.attemptIds=GH.attemptIds||{};
   GH.attemptTime=GH.attemptTime||new Date().toISOString();
   const rows=GH.items.filter(p=>GH.marks[p.id]).map(p=>{ const m=GH.marks[p.id];
@@ -847,6 +936,9 @@ async function ghSaveNow(){
     const a=await ask({title:unmarked+' item'+(unmarked===1?' is':'s are')+' unmarked', body:'<p>Unmarked items are not saved. Mark the rest ✓, save only the '+rows.length+' you marked, or go back.</p>', ok:'Mark rest ✓ and save', alt:'Save '+rows.length+' only', cancel:'Go back'});
     if(!a) return;
     if(a===true){ ghRestPass(); return ghSaveNow(); }
+  }
+  if(GH.ext&&GH.ext.src==='jp'&&GH.technicalReceipt&&GH.technicalReceipt.state!=='complete'){
+    toast('Japanese save needs reconciliation. Original IDs and handwriting are retained; this sheet will not be sent again automatically.',9500);return;
   }
   /* Offline study, including an interrupted network save while Wi-Fi still
      appears connected, uses durable local queueing instead of data loss. */
@@ -886,8 +978,8 @@ async function ghSaveNow(){
   }
   const hub=!GH.ext||GH.ext.src==='hub';
   const c=ghCfg();
-  const jpKeyNow=(typeof JP!=='undefined'&&JP.key)||c.key;
-  const jpUrlNow=(typeof JP!=='undefined'&&JP.url)||c.url;
+  const jpKeyNow=(typeof JP!=='undefined'&&JP.key)||'';
+  const jpUrlNow=(typeof JP!=='undefined'&&JP.url)||'';
   /* Do not treat a skipped Japanese connection as a successful save. */
   if(!hub&&!DEMO&&(!jpKeyNow||!jpUrlNow||!jpUser()||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jpUser()))){
@@ -913,46 +1005,56 @@ async function ghSaveNow(){
   let extra='', plan=null;
   const logTable=(GH_PANEL&&$('jp-log')?$('jp-log').value.trim():c.log);
   if(!hub&&!DEMO&&jpUrlNow&&jpKeyNow){
-    const today=ghDay();
-    const log=GH.items.filter(p=>GH.marks[p.id]).map(p=>{ const m=GH.marks[p.id];
-      return {user_id:c.user||ghWho(), kanji:p.kanji||p.prompt, direction:ghDirOf(p), test_type:c.type||'ghost', test_date:today, is_correct:m===1, rating:m===1?5:m===2?3:1, seconds:ghSeconds(p.id)}; })
-      .reduce((acc,r)=>{ const i=acc.findIndex(x=>x.kanji===r.kanji&&x.direction===r.direction);
-        if(i<0){ acc.push(r); return acc; }
-        const s=Math.max(acc[i].seconds||0, r.seconds||0);
-        if(r.rating<acc[i].rating) acc[i]=r;                 // worst mark wins
-        acc[i].seconds=s;                                    // longest time wins
-        return acc; },[]);
+    let scope;
     try{
-      plan=await jpUpdateReviews(log, jpUrlNow, jpKeyNow, GH.sessionId);
-      extra=' · japanese_user_reviews updated';
+      scope=await jpBeginRead();
+      scope.module.assertLogTable(logTable);
+      scope.module.assertRetryState(GH.technicalReceipt);
+      if(GH.ext.technicalUid!==scope.lease.uid||GH.ext.hubOwner!==(SESSION&&SESSION.user&&SESSION.user.id))
+        throw Object.assign(Error('Retained Japanese sheet owner needs review'),{code:'TECHNICAL_OWNER_MAPPING_REQUIRED'});
+      const today=ghDay();
+      const log=GH.items.filter(p=>GH.marks[p.id]).map(p=>{const m=GH.marks[p.id];
+        return {user_id:scope.owner,kanji:p.kanji||p.prompt,direction:ghDirOf(p),test_type:c.type||'ghost',
+          test_date:today,is_correct:m===1,rating:m===1?5:m===2?3:1,seconds:ghSeconds(p.id)};
+      }).reduce((acc,r)=>{
+        const i=acc.findIndex(x=>x.kanji===r.kanji&&x.direction===r.direction);
+        if(i<0){acc.push(r);return acc;}
+        const seconds=Math.max(acc[i].seconds||0,r.seconds||0);
+        if(r.rating<acc[i].rating)acc[i]=r;
+        acc[i].seconds=seconds;return acc;
+      },[]);
+      plan=await jpUpdateReviews(log,scope,GH.sessionId);
+      extra=' · Japanese reviews updated';
       const halved=(plan||[]).filter(x=>x.halved);
-      if(halved.length) extra+=' · '+halved.length+' slow ✓ at half interval ('+halved.map(x=>x.days+'d').join(', ')+')';
+      if(halved.length)extra+=' · '+halved.length+' slow ✓ at half interval';
       const writes=GH.items.filter(p=>p.rev&&GH.marks[p.id]).reduce((acc,p)=>{
-        const k=p.kanji||p.answer, pass=GH.marks[p.id]===1, i=acc.findIndex(x=>x.kanji===k);
-        if(i<0) acc.push({kanji:k, pass}); else acc[i].pass=acc[i].pass&&pass;
-        return acc; },[]);
-      if(writes.length){
-        const n=await jpUpdateMarkings(writes, jpUrlNow, jpKeyNow, jpUser());
-        extra+=' · '+n+' かな→漢字 rating'+(n===1?'':'s');
-      }
+        const k=p.kanji||p.answer,pass=GH.marks[p.id]===1,i=acc.findIndex(x=>x.kanji===k);
+        if(i<0)acc.push({kanji:k,pass});else acc[i].pass=acc[i].pass&&pass;
+        return acc;
+      },[]);
+      if(writes.length){const n=await jpUpdateMarkings(writes,scope);extra+=' · '+n+' writing ratings';}
       if(logTable){
-        try{
-          const bare=log.map(({seconds, ...r})=>r);   // log tables have no seconds column
-          const r=await fetch(`${jpUrlNow}/rest/v1/${encodeURIComponent(logTable)}`,{method:'POST',headers:{apikey:jpKeyNow,Authorization:'Bearer '+jpKeyNow,'Content-Type':'application/json',Prefer:'return=minimal'},body:JSON.stringify(bare)});
-          if(r.ok) extra+=' + '+logTable;
-        }catch(e){}
+        const bare=log.map(({seconds,...r})=>r);
+        await jpWrite(scope,logTable,bare,'return=minimal');
+        extra+=' + daily log';
       }
+      await jpAssert(scope);
+      await ghDraftPersist();
+      await jpAssert(scope);
+      if(GH.technicalReceipt)GH.technicalReceipt.state='complete';
     }catch(e){
-      /* Never clear the draft or downgrade to a different log table when a
-         review write has an uncertain outcome. Retry with the same session ID. */
-      if(window.WTOffline){
-        try{await ghQueueOfflineSession(rows);}
-        catch(local){toast('Japanese save incomplete and local queue failed: '+(local.message||local)+
-          '. Handwriting kept for retry.',9500);}
-      }else toast('Japanese save incomplete ('+(e.message||e)+'). Sheet kept; retry with the same marks.',9500);
+      // Earlier acknowledgements plus a later failure are a partial save.
+      // Keep original IDs/ink; these aggregate tables have no atomic receipt.
+      if(window.WTOffline&&GH.technicalReceipt){
+        try{await WTOffline.queue({id:'ghost-'+GH.sessionId,owner:GH.ext.hubOwner,kind:'japanese',
+          createdAt:GH.attemptTime,technicalReceipt:GH.technicalReceipt,attemptIds:{...GH.attemptIds},
+          items:GH.items,marks:{...GH.marks},strokes:GH.strokes});}catch(local){}
+      }
+      toast(jpErrorText(e)+' Original sheet retained for review/export.',9500);
       return;
-    }
+    }finally{if(scope)scope.access.release(scope.lease);}
   }
+
   toast((GH.ext?log_n(rows.length):rows.length+' result'+(rows.length===1?'':'s')+' saved')+extra, 5200);
   GH.savePrepared=false;
   ghDraftClear(); // essential review + marking writes were acknowledged
