@@ -90,7 +90,7 @@ function rig(){
   vm.runInNewContext(store,env);
   return {
     WT:env.window.WTOffline,records,maps,fetched,failOnce,navigator,
-    setSession:v=>{session=v;},cacheSize:()=>maps.get('wt-ipad-assets-phase8')?.size||0
+    setSession:v=>{session=v;},cacheSize:()=>maps.get('wt-ipad-assets-phase8-ol3c')?.size||0
   };
 }
 test('Phase 6 asset manifest covers all new study screens and dependencies',()=>{
